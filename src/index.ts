@@ -3,16 +3,21 @@ import express from 'express';
 import cors from 'cors';
 import { PrismaClient } from '@prisma/client';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import {
+  CANONICAL_PARTS,
+  computeServiceAlerts,
+  ensureDefaultIntervals,
+  normalizePart,
+} from './services/intervalEngine';
 
 const app = express();
 const prisma = new PrismaClient();
 const PORT = 3000;
-const GEMINI_MODEL = 'gemini-3.5-flash-lite'; // Change this if your account uses another alias (e.g., gemini-2.5-flash-lite)
+const GEMINI_MODEL = 'gemini-3.5-flash-lite'; // Keep the model that already works
 
 app.use(cors());
 app.use(express.json());
 
-// Initialize Gemini with the API key from .env
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY as string);
 
 // 1. Check the API status and Supabase connection
@@ -20,16 +25,16 @@ app.get('/api/status', async (req, res) => {
   try {
     const userCount = await prisma.user.count();
     res.json({
-      message: 'API and database connected successfully!',
-      registeredUsers: userCount,
+      message: '¡API y Base de Datos conectadas con éxito!',
+      usuariosRegistrados: userCount,
     });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ error: 'Database connection error' });
+    res.status(500).json({ error: 'Error en la conexión con la base de datos' });
   }
 });
 
-// 2. Extract the action, part, and mileage from the dictation with Gemini
+// 2. Extract the action, standardized part, and mileage with Gemini
 app.post('/api/parse-maintenance', async (req, res) => {
   try {
     const { text } = req.body;
@@ -45,17 +50,25 @@ app.post('/api/parse-maintenance', async (req, res) => {
 
     const prompt = `You are an expert automotive maintenance assistant.
 Extract the maintenance details from the user's spoken input. The input may be in English or Spanish.
-Return the action and part values in English, even when the input is in Spanish.
+Return "action" in lowercase English (for example: change, inspection, repair, rotation, replacement), even when the input is in Spanish.
+If "part" matches one of these canonical names, return the exact lowercase English canonical name:
+${CANONICAL_PARTS.join(', ')}
+If "part" does NOT match any canonical name above, keep "part" in lowercase in the same language as the user's input.
+
 Return only valid JSON with this structure:
 {
-  "action": "string (for example: oil change, inspection, repair)",
-  "part": "string (for example: engine oil, brake pads, air filter)",
+  "action": "string (lowercase English: change, inspection, repair, rotation, replacement)",
+  "part": "string (exact canonical name if matched, otherwise in the user's language)",
   "mileage": "number or null if not mentioned"
 }
 User's spoken input: """${text}"""`;
 
     const result = await model.generateContent(prompt);
     const extractedData = JSON.parse(result.response.text());
+
+    if (typeof extractedData.part === 'string') {
+      extractedData.part = normalizePart(extractedData.part);
+    }
 
     res.json({ success: true, data: extractedData });
   } catch (error) {
@@ -104,16 +117,29 @@ async function getOrCreateDefaultVehicle() {
   return user.vehicles[0];
 }
 
-// 3. Read the real maintenance history from Supabase
+// 3. Read the vehicle, maintenance history, intervals, and calculated alerts
 app.get('/api/maintenance', async (req, res) => {
   try {
     const vehicle = await getOrCreateDefaultVehicle();
-    const records = await prisma.maintenanceRecord.findMany({
-      where: { vehicleId: vehicle.id },
-      orderBy: { date: 'desc' },
-    });
+    const [records, intervals] = await Promise.all([
+      prisma.maintenanceRecord.findMany({
+        where: { vehicleId: vehicle.id },
+        orderBy: { date: 'desc' },
+      }),
+      ensureDefaultIntervals(prisma, vehicle.id),
+    ]);
 
-    res.json({ success: true, vehicle, data: records });
+    const alerts = computeServiceAlerts(vehicle, records, intervals);
+    const nextAlert = alerts[0] ?? null;
+
+    res.json({
+      success: true,
+      vehicle,
+      data: records,
+      intervals,
+      alerts,
+      nextAlert,
+    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Failed to retrieve maintenance history.' });
@@ -126,7 +152,9 @@ app.post('/api/maintenance', async (req, res) => {
     const { action, part, mileage } = req.body;
 
     if (!action || !part) {
-      return res.status(400).json({ error: 'The action and part fields are required.' });
+      return res
+        .status(400)
+        .json({ error: 'The action and part fields are required.' });
     }
 
     const vehicle = await getOrCreateDefaultVehicle();
@@ -138,11 +166,13 @@ app.post('/api/maintenance', async (req, res) => {
       ? Math.round(numericMileage)
       : vehicle.currentMileage;
 
+    const normalizedPart = normalizePart(String(part));
+
     const record = await prisma.maintenanceRecord.create({
       data: {
         vehicleId: vehicle.id,
         action: String(action).trim(),
-        part: String(part).trim(),
+        part: normalizedPart,
         mileage: parsedMileage,
         isAiGenerated: true,
       },
@@ -162,6 +192,95 @@ app.post('/api/maintenance', async (req, res) => {
   }
 });
 
+// 5. Create or customize a maintenance interval per part
+app.put('/api/intervals', async (req, res) => {
+  try {
+    const { part, mileageInterval, monthsInterval } = req.body;
+
+    const parsedMiles = Number(mileageInterval);
+    const parsedMonths = Number(monthsInterval);
+
+    if (
+      !part ||
+      Number.isNaN(parsedMiles) ||
+      parsedMiles <= 0 ||
+      Number.isNaN(parsedMonths) ||
+      parsedMonths <= 0
+    ) {
+      return res.status(400).json({
+        error: 'Valid part, mileageInterval (>0), and monthsInterval (>0) are required.',
+      });
+    }
+
+    const vehicle = await getOrCreateDefaultVehicle();
+    const normalizedPart = normalizePart(String(part));
+
+    const interval = await prisma.serviceInterval.upsert({
+      where: {
+        vehicleId_part: {
+          vehicleId: vehicle.id,
+          part: normalizedPart,
+        },
+      },
+      update: {
+        mileageInterval: Math.round(parsedMiles),
+        monthsInterval: Math.round(parsedMonths),
+      },
+      create: {
+        vehicleId: vehicle.id,
+        part: normalizedPart,
+        mileageInterval: Math.round(parsedMiles),
+        monthsInterval: Math.round(parsedMonths),
+      },
+    });
+
+    res.json({ success: true, data: interval });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Failed to save service interval.' });
+  }
+});
+
+// 6. Update the current odometer manually (recalculates alerts immediately)
+app.patch('/api/vehicle/mileage', async (req, res) => {
+  try {
+    const { currentMileage } = req.body;
+    const parsedMileage = Number(currentMileage);
+
+    if (Number.isNaN(parsedMileage) || parsedMileage < 0) {
+      return res
+        .status(400)
+        .json({ error: 'A valid non-negative currentMileage is required.' });
+    }
+
+    const vehicle = await getOrCreateDefaultVehicle();
+    const updatedVehicle = await prisma.vehicle.update({
+      where: { id: vehicle.id },
+      data: { currentMileage: Math.round(parsedMileage) },
+    });
+
+    const [records, intervals] = await Promise.all([
+      prisma.maintenanceRecord.findMany({
+        where: { vehicleId: updatedVehicle.id },
+        orderBy: { date: 'desc' },
+      }),
+      ensureDefaultIntervals(prisma, updatedVehicle.id),
+    ]);
+
+    const alerts = computeServiceAlerts(updatedVehicle, records, intervals);
+
+    res.json({
+      success: true,
+      vehicle: updatedVehicle,
+      alerts,
+      nextAlert: alerts[0] ?? null,
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Failed to update vehicle mileage.' });
+  }
+});
+
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Backend server running at http://0.0.0.0:${PORT}`);
+  console.log(`🚀 Backend server running at http://0.0.0.0:${PORT}`);
 });
