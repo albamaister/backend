@@ -19,10 +19,11 @@ model User {
 model Vehicle {
   id             String                @id @default(uuid())
   userId         String
-  make           String                
-  model          String                
+  make           String
+  model          String
   year           Int
-  currentMileage Int                   
+  currentMileage Int
+  distanceUnit   String                @default("mi")
   user           User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
   records        MaintenanceRecord[]
   intervals      ServiceInterval[]

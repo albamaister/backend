@@ -5,13 +5,15 @@ import {
   ServiceInterval,
 } from '@prisma/client';
 
+export type DistanceUnit = 'mi' | 'km';
+
 export interface DefaultIntervalRule {
   part: string;
   mileageInterval: number;
   monthsInterval: number;
 }
 
-export const DEFAULT_SERVICE_INTERVALS: DefaultIntervalRule[] = [
+export const DEFAULT_SERVICE_INTERVALS_MI: DefaultIntervalRule[] = [
   { part: 'engine oil', mileageInterval: 5000, monthsInterval: 6 },
   { part: 'oil filter', mileageInterval: 5000, monthsInterval: 6 },
   { part: 'tire rotation', mileageInterval: 6000, monthsInterval: 6 },
@@ -27,32 +29,76 @@ export const DEFAULT_SERVICE_INTERVALS: DefaultIntervalRule[] = [
   { part: 'spark plugs', mileageInterval: 60000, monthsInterval: 60 },
 ];
 
-export const CANONICAL_PARTS = DEFAULT_SERVICE_INTERVALS.map(i => i.part);
+export const DEFAULT_SERVICE_INTERVALS_KM: DefaultIntervalRule[] = [
+  { part: 'engine oil', mileageInterval: 8000, monthsInterval: 6 },
+  { part: 'oil filter', mileageInterval: 8000, monthsInterval: 6 },
+  { part: 'tire rotation', mileageInterval: 10000, monthsInterval: 6 },
+  { part: 'air filter', mileageInterval: 24000, monthsInterval: 12 },
+  { part: 'cabin air filter', mileageInterval: 24000, monthsInterval: 12 },
+  { part: 'wiper blades', mileageInterval: 24000, monthsInterval: 12 },
+  { part: 'brake fluid', mileageInterval: 48000, monthsInterval: 24 },
+  { part: 'brake pads', mileageInterval: 64500, monthsInterval: 36 },
+  { part: 'battery', mileageInterval: 80000, monthsInterval: 48 },
+  { part: 'tires', mileageInterval: 80000, monthsInterval: 60 },
+  { part: 'transmission fluid', mileageInterval: 96500, monthsInterval: 60 },
+  { part: 'coolant', mileageInterval: 96500, monthsInterval: 60 },
+  { part: 'spark plugs', mileageInterval: 96500, monthsInterval: 60 },
+];
 
-// Mapping for common synonyms that Gemini or the user might enter
+export const CANONICAL_PARTS = DEFAULT_SERVICE_INTERVALS_MI.map(i => i.part);
+
+// Fallback aliases for manual user edits or minor LLM variations
 const PART_ALIASES: Record<string, string> = {
   oil: 'engine oil',
   'motor oil': 'engine oil',
   'engine oil change': 'engine oil',
-  'aceite': 'engine oil',
+  aceite: 'engine oil',
   'aceite de motor': 'engine oil',
-  'brakes': 'brake pads',
+  brakes: 'brake pads',
   'front brake pads': 'brake pads',
   'rear brake pads': 'brake pads',
   'pastillas de freno': 'brake pads',
-  'balatas': 'brake pads',
+  balatas: 'brake pads',
   'engine air filter': 'air filter',
   'filtro de aire': 'air filter',
   'cabin filter': 'cabin air filter',
   'filtro de cabina': 'cabin air filter',
-  'tyres': 'tires',
-  'llantas': 'tires',
-  'neumaticos': 'tires',
-  'bateria': 'battery',
-  'bujias': 'spark plugs',
-  'anticongelante': 'coolant',
-  'limpiaparabrisas': 'wiper blades',
+  tyres: 'tires',
+  llantas: 'tires',
+  neumaticos: 'tires',
+  bateria: 'battery',
+  bujias: 'spark plugs',
+  anticongelante: 'coolant',
+  limpiaparabrisas: 'wiper blades',
 };
+
+const KM_PER_MILE = 1.60934;
+
+export function normalizeUnit(unit?: string | null): DistanceUnit {
+  return unit === 'km' ? 'km' : 'mi';
+}
+
+export function convertDistance(
+  value: number,
+  from: DistanceUnit,
+  to: DistanceUnit
+): number {
+  if (from === to) return value;
+  return from === 'mi'
+    ? Math.round(value * KM_PER_MILE)
+    : Math.round(value / KM_PER_MILE);
+}
+
+// Round converted service intervals to the nearest 500 for clean display
+export function convertIntervalDistance(
+  value: number,
+  from: DistanceUnit,
+  to: DistanceUnit
+): number {
+  if (from === to) return value;
+  const raw = from === 'mi' ? value * KM_PER_MILE : value / KM_PER_MILE;
+  return Math.max(500, Math.round(raw / 500) * 500);
+}
 
 export function normalizePart(rawPart: string): string {
   const cleaned = rawPart.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -69,7 +115,7 @@ export interface ServiceAlert {
   monthsInterval: number;
   status: AlertStatus;
   trigger: AlertTrigger;
-  progress: number; // 0 to 100+ (percentage consumed for the closest criterion)
+  progress: number;
   lastServiceDate: string | null;
   lastServiceMileage: number | null;
   nextDueMileage: number | null;
@@ -92,7 +138,8 @@ const MS_PER_DAY = 1000 * 60 * 60 * 24;
 
 export async function ensureDefaultIntervals(
   prisma: PrismaClient,
-  vehicleId: string
+  vehicleId: string,
+  unit: DistanceUnit = 'mi'
 ): Promise<ServiceInterval[]> {
   const existing = await prisma.serviceInterval.findMany({
     where: { vehicleId },
@@ -102,8 +149,11 @@ export async function ensureDefaultIntervals(
     return existing;
   }
 
+  const defaults =
+    unit === 'km' ? DEFAULT_SERVICE_INTERVALS_KM : DEFAULT_SERVICE_INTERVALS_MI;
+
   await prisma.serviceInterval.createMany({
-    data: DEFAULT_SERVICE_INTERVALS.map(rule => ({
+    data: defaults.map(rule => ({
       vehicleId,
       part: rule.part,
       mileageInterval: rule.mileageInterval,
@@ -130,7 +180,9 @@ export function computeServiceAlerts(
   intervals: ServiceInterval[],
   now: Date = new Date()
 ): ServiceAlert[] {
-  // Index the latest record for each normalized part
+  const unit = normalizeUnit(vehicle.distanceUnit);
+
+  // Index the latest maintenance record per normalized part
   const latestByPart = new Map<string, MaintenanceRecord>();
 
   for (const record of records) {
@@ -163,26 +215,32 @@ export function computeServiceAlerts(
       };
     }
 
-    // Mileage calculation
+    // Distance-based calculation
     const nextDueMileage = lastRecord.mileage + interval.mileageInterval;
-    const milesUsed = Math.max(0, vehicle.currentMileage - lastRecord.mileage);
+    const distanceUsed = Math.max(0, vehicle.currentMileage - lastRecord.mileage);
     const milesRemaining = nextDueMileage - vehicle.currentMileage;
     const mileageRatio =
-      interval.mileageInterval > 0 ? milesUsed / interval.mileageInterval : 0;
+      interval.mileageInterval > 0 ? distanceUsed / interval.mileageInterval : 0;
 
-    // Time calculation
+    // Time-based calculation
     const nextDueDate = addMonths(lastRecord.date, interval.monthsInterval);
     const totalWindowMs = Math.max(1, nextDueDate.getTime() - lastRecord.date.getTime());
     const elapsedMs = Math.max(0, now.getTime() - lastRecord.date.getTime());
     const daysRemaining = Math.ceil((nextDueDate.getTime() - now.getTime()) / MS_PER_DAY);
     const timeRatio = elapsedMs / totalWindowMs;
 
-    const trigger: AlertTrigger = mileageRatio >= timeRatio ? 'mileage' : 'time';
+    // Prefer distance as primary trigger for freshly logged records
+    let trigger: AlertTrigger = mileageRatio >= timeRatio ? 'mileage' : 'time';
+    if (mileageRatio === 0 && timeRatio < 0.1) {
+      trigger = 'mileage';
+    }
+
     const progress = Math.round(Math.max(mileageRatio, timeRatio) * 100);
 
-    // "Due soon" threshold: 15% of the interval (minimum 500 mi) or 30 days
+    // Due-soon threshold: 15% of interval (min 500 mi / 800 km) or 30 days
+    const minDueSoon = unit === 'km' ? 800 : 500;
     const dueSoonMileageThreshold = Math.max(
-      500,
+      minDueSoon,
       Math.round(interval.mileageInterval * 0.15)
     );
 
@@ -210,7 +268,7 @@ export function computeServiceAlerts(
     };
   });
 
-  // Sort: overdue -> due soon -> on track (by highest progress) -> no history
+  // Sort by urgency: overdue -> due_soon -> ok (highest progress first) -> untracked
   return alerts.sort((a, b) => {
     const priorityDiff = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
     if (priorityDiff !== 0) return priorityDiff;

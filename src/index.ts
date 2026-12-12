@@ -6,35 +6,38 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import {
   CANONICAL_PARTS,
   computeServiceAlerts,
+  convertDistance,
+  convertIntervalDistance,
   ensureDefaultIntervals,
   normalizePart,
+  normalizeUnit,
 } from './services/intervalEngine';
 
 const app = express();
 const prisma = new PrismaClient();
 const PORT = 3000;
-const GEMINI_MODEL = 'gemini-3.5-flash-lite'; // Keep the model that already works
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 app.use(cors());
 app.use(express.json());
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY as string);
 
-// 1. Check the API status and Supabase connection
+// 1. Check API status and Supabase database connection
 app.get('/api/status', async (req, res) => {
   try {
     const userCount = await prisma.user.count();
     res.json({
-      message: '¡API y Base de Datos conectadas con éxito!',
-      usuariosRegistrados: userCount,
+      message: 'API and Database connected successfully',
+      registeredUsers: userCount,
     });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ error: 'Error en la conexión con la base de datos' });
+    res.status(500).json({ error: 'Database connection error.' });
   }
 });
 
-// 2. Extract the action, standardized part, and mileage with Gemini
+// 2. Parse maintenance action, standardized part, and mileage with Gemini
 app.post('/api/parse-maintenance', async (req, res) => {
   try {
     const { text } = req.body;
@@ -77,7 +80,7 @@ User's spoken input: """${text}"""`;
   }
 });
 
-// Temporary helper for the MVP while we connect the real login
+// Temporary helper for the MVP until real authentication is connected
 async function getOrCreateDefaultVehicle() {
   let user = await prisma.user.findUnique({
     where: { email: 'demo@garagelog.app' },
@@ -95,6 +98,7 @@ async function getOrCreateDefaultVehicle() {
             model: 'RAV4',
             year: 2021,
             currentMileage: 49500,
+            distanceUnit: 'mi',
           },
         },
       },
@@ -110,6 +114,7 @@ async function getOrCreateDefaultVehicle() {
         model: 'RAV4',
         year: 2021,
         currentMileage: 49500,
+        distanceUnit: 'mi',
       },
     });
   }
@@ -117,16 +122,18 @@ async function getOrCreateDefaultVehicle() {
   return user.vehicles[0];
 }
 
-// 3. Read the vehicle, maintenance history, intervals, and calculated alerts
+// 3. Fetch active vehicle, maintenance history, intervals, and computed alerts
 app.get('/api/maintenance', async (req, res) => {
   try {
     const vehicle = await getOrCreateDefaultVehicle();
+    const unit = normalizeUnit(vehicle.distanceUnit);
+
     const [records, intervals] = await Promise.all([
       prisma.maintenanceRecord.findMany({
         where: { vehicleId: vehicle.id },
         orderBy: { date: 'desc' },
       }),
-      ensureDefaultIntervals(prisma, vehicle.id),
+      ensureDefaultIntervals(prisma, vehicle.id, unit),
     ]);
 
     const alerts = computeServiceAlerts(vehicle, records, intervals);
@@ -146,7 +153,7 @@ app.get('/api/maintenance', async (req, res) => {
   }
 });
 
-// 4. Save the confirmed record and update the vehicle odometer
+// 4. Save confirmed maintenance record and update vehicle odometer
 app.post('/api/maintenance', async (req, res) => {
   try {
     const { action, part, mileage } = req.body;
@@ -192,23 +199,24 @@ app.post('/api/maintenance', async (req, res) => {
   }
 });
 
-// 5. Create or customize a maintenance interval per part
+// 5. Create or update a custom service interval for a part
 app.put('/api/intervals', async (req, res) => {
   try {
     const { part, mileageInterval, monthsInterval } = req.body;
 
-    const parsedMiles = Number(mileageInterval);
+    const parsedDistance = Number(mileageInterval);
     const parsedMonths = Number(monthsInterval);
 
     if (
       !part ||
-      Number.isNaN(parsedMiles) ||
-      parsedMiles <= 0 ||
+      Number.isNaN(parsedDistance) ||
+      parsedDistance <= 0 ||
       Number.isNaN(parsedMonths) ||
       parsedMonths <= 0
     ) {
       return res.status(400).json({
-        error: 'Valid part, mileageInterval (>0), and monthsInterval (>0) are required.',
+        error:
+          'Valid part, mileageInterval (>0), and monthsInterval (>0) are required.',
       });
     }
 
@@ -223,13 +231,13 @@ app.put('/api/intervals', async (req, res) => {
         },
       },
       update: {
-        mileageInterval: Math.round(parsedMiles),
+        mileageInterval: Math.round(parsedDistance),
         monthsInterval: Math.round(parsedMonths),
       },
       create: {
         vehicleId: vehicle.id,
         part: normalizedPart,
-        mileageInterval: Math.round(parsedMiles),
+        mileageInterval: Math.round(parsedDistance),
         monthsInterval: Math.round(parsedMonths),
       },
     });
@@ -241,7 +249,7 @@ app.put('/api/intervals', async (req, res) => {
   }
 });
 
-// 6. Update the current odometer manually (recalculates alerts immediately)
+// 6. Manually update the current vehicle odometer
 app.patch('/api/vehicle/mileage', async (req, res) => {
   try {
     const { currentMileage } = req.body;
@@ -259,12 +267,13 @@ app.patch('/api/vehicle/mileage', async (req, res) => {
       data: { currentMileage: Math.round(parsedMileage) },
     });
 
+    const unit = normalizeUnit(updatedVehicle.distanceUnit);
     const [records, intervals] = await Promise.all([
       prisma.maintenanceRecord.findMany({
         where: { vehicleId: updatedVehicle.id },
         orderBy: { date: 'desc' },
       }),
-      ensureDefaultIntervals(prisma, updatedVehicle.id),
+      ensureDefaultIntervals(prisma, updatedVehicle.id, unit),
     ]);
 
     const alerts = computeServiceAlerts(updatedVehicle, records, intervals);
@@ -278,6 +287,99 @@ app.patch('/api/vehicle/mileage', async (req, res) => {
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Failed to update vehicle mileage.' });
+  }
+});
+
+// 7. Switch vehicle distance unit (mi <-> km) and convert existing data
+app.patch('/api/vehicle/unit', async (req, res) => {
+  try {
+    const { distanceUnit, convertExisting = true } = req.body;
+
+    if (distanceUnit !== 'mi' && distanceUnit !== 'km') {
+      return res
+        .status(400)
+        .json({ error: 'distanceUnit must be either "mi" or "km".' });
+    }
+
+    const vehicle = await getOrCreateDefaultVehicle();
+    const fromUnit = normalizeUnit(vehicle.distanceUnit);
+    const toUnit = normalizeUnit(distanceUnit);
+
+    const [existingRecords, existingIntervals] = await Promise.all([
+      prisma.maintenanceRecord.findMany({
+        where: { vehicleId: vehicle.id },
+      }),
+      ensureDefaultIntervals(prisma, vehicle.id, fromUnit),
+    ]);
+
+    if (fromUnit !== toUnit) {
+      await prisma.$transaction([
+        prisma.vehicle.update({
+          where: { id: vehicle.id },
+          data: {
+            distanceUnit: toUnit,
+            ...(convertExisting
+              ? {
+                  currentMileage: convertDistance(
+                    vehicle.currentMileage,
+                    fromUnit,
+                    toUnit
+                  ),
+                }
+              : {}),
+          },
+        }),
+        ...(convertExisting
+          ? existingRecords.map(r =>
+              prisma.maintenanceRecord.update({
+                where: { id: r.id },
+                data: { mileage: convertDistance(r.mileage, fromUnit, toUnit) },
+              })
+            )
+          : []),
+        ...(convertExisting
+          ? existingIntervals.map(i =>
+              prisma.serviceInterval.update({
+                where: { id: i.id },
+                data: {
+                  mileageInterval: convertIntervalDistance(
+                    i.mileageInterval,
+                    fromUnit,
+                    toUnit
+                  ),
+                },
+              })
+            )
+          : []),
+      ]);
+    }
+
+    const updatedVehicle = await prisma.vehicle.findUniqueOrThrow({
+      where: { id: vehicle.id },
+    });
+    const [records, intervals] = await Promise.all([
+      prisma.maintenanceRecord.findMany({
+        where: { vehicleId: updatedVehicle.id },
+        orderBy: { date: 'desc' },
+      }),
+      prisma.serviceInterval.findMany({
+        where: { vehicleId: updatedVehicle.id },
+      }),
+    ]);
+
+    const alerts = computeServiceAlerts(updatedVehicle, records, intervals);
+
+    res.json({
+      success: true,
+      vehicle: updatedVehicle,
+      data: records,
+      intervals,
+      alerts,
+      nextAlert: alerts[0] ?? null,
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Failed to update distance unit.' });
   }
 });
 
