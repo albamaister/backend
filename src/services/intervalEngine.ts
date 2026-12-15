@@ -73,6 +73,8 @@ const PART_ALIASES: Record<string, string> = {
 };
 
 const KM_PER_MILE = 1.60934;
+const DUE_SOON_DAYS_THRESHOLD = 30;
+const MS_PER_DAY = 1000 * 60 * 60 * 24;
 
 export function normalizeUnit(unit?: string | null): DistanceUnit {
   return unit === 'km' ? 'km' : 'mi';
@@ -134,8 +136,6 @@ function addMonths(date: Date, months: number): Date {
   return result;
 }
 
-const MS_PER_DAY = 1000 * 60 * 60 * 24;
-
 export async function ensureDefaultIntervals(
   prisma: PrismaClient,
   vehicleId: string,
@@ -182,13 +182,19 @@ export function computeServiceAlerts(
 ): ServiceAlert[] {
   const unit = normalizeUnit(vehicle.distanceUnit);
 
-  // Index the latest maintenance record per normalized part
+  // Index the most recent maintenance record per normalized part (tie-break by mileage)
   const latestByPart = new Map<string, MaintenanceRecord>();
 
   for (const record of records) {
     const key = normalizePart(record.part);
     const current = latestByPart.get(key);
-    if (!current || record.date > current.date || record.mileage > current.mileage) {
+    const isNewer =
+      !current ||
+      record.date.getTime() > current.date.getTime() ||
+      (record.date.getTime() === current.date.getTime() &&
+        record.mileage > current.mileage);
+
+    if (isNewer) {
       latestByPart.set(key, record);
     }
   }
@@ -215,41 +221,63 @@ export function computeServiceAlerts(
       };
     }
 
-    // Distance-based calculation
+    // Distance-based evaluation
     const nextDueMileage = lastRecord.mileage + interval.mileageInterval;
     const distanceUsed = Math.max(0, vehicle.currentMileage - lastRecord.mileage);
     const milesRemaining = nextDueMileage - vehicle.currentMileage;
     const mileageRatio =
       interval.mileageInterval > 0 ? distanceUsed / interval.mileageInterval : 0;
 
-    // Time-based calculation
+    // Time-based evaluation
     const nextDueDate = addMonths(lastRecord.date, interval.monthsInterval);
     const totalWindowMs = Math.max(1, nextDueDate.getTime() - lastRecord.date.getTime());
     const elapsedMs = Math.max(0, now.getTime() - lastRecord.date.getTime());
     const daysRemaining = Math.ceil((nextDueDate.getTime() - now.getTime()) / MS_PER_DAY);
     const timeRatio = elapsedMs / totalWindowMs;
 
-    // Prefer distance as primary trigger for freshly logged records
-    let trigger: AlertTrigger = mileageRatio >= timeRatio ? 'mileage' : 'time';
-    if (mileageRatio === 0 && timeRatio < 0.1) {
-      trigger = 'mileage';
-    }
-
-    const progress = Math.round(Math.max(mileageRatio, timeRatio) * 100);
-
-    // Due-soon threshold: 15% of interval (min 500 mi / 800 km) or 30 days
+    // Due-soon threshold: 15% of distance interval (min 500 mi / 800 km) or 30 days
     const minDueSoon = unit === 'km' ? 800 : 500;
     const dueSoonMileageThreshold = Math.max(
       minDueSoon,
       Math.round(interval.mileageInterval * 0.15)
     );
 
+    const overdueByDistance = milesRemaining <= 0;
+    const overdueByTime = daysRemaining <= 0;
+    const dueSoonByDistance = milesRemaining <= dueSoonMileageThreshold;
+    const dueSoonByTime = daysRemaining <= DUE_SOON_DAYS_THRESHOLD;
+
     let status: AlertStatus = 'ok';
-    if (milesRemaining <= 0 || daysRemaining <= 0) {
+    let trigger: AlertTrigger;
+
+    if (overdueByDistance || overdueByTime) {
       status = 'overdue';
-    } else if (milesRemaining <= dueSoonMileageThreshold || daysRemaining <= 30) {
+      if (overdueByDistance && !overdueByTime) {
+        trigger = 'mileage';
+      } else if (overdueByTime && !overdueByDistance) {
+        trigger = 'time';
+      } else {
+        trigger = mileageRatio >= timeRatio ? 'mileage' : 'time';
+      }
+    } else if (dueSoonByDistance || dueSoonByTime) {
       status = 'due_soon';
+      if (dueSoonByDistance && !dueSoonByTime) {
+        trigger = 'mileage';
+      } else if (dueSoonByTime && !dueSoonByDistance) {
+        trigger = 'time';
+      } else {
+        trigger = mileageRatio >= timeRatio ? 'mileage' : 'time';
+      }
+    } else {
+      // Prefer distance display on freshly logged records before meaningful time passes
+      if (mileageRatio === 0 && timeRatio < 0.1) {
+        trigger = 'mileage';
+      } else {
+        trigger = mileageRatio >= timeRatio ? 'mileage' : 'time';
+      }
     }
+
+    const progress = Math.round(Math.max(mileageRatio, timeRatio) * 100);
 
     return {
       intervalId: interval.id,
@@ -268,12 +296,35 @@ export function computeServiceAlerts(
     };
   });
 
-  // Sort by urgency: overdue -> due_soon -> ok (highest progress first) -> untracked
+  // Sort by bucket:
+  // - overdue / due_soon: highest % of its own safety interval first
+  // - ok: soonest calendar due date first (no artificial mi/day estimation)
+  // - untracked: shortest interval first
   return alerts.sort((a, b) => {
     const priorityDiff = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
     if (priorityDiff !== 0) return priorityDiff;
-    if (a.status !== 'untracked' && b.status !== 'untracked') {
-      return b.progress - a.progress;
+
+    if (a.status === 'overdue' || a.status === 'due_soon') {
+      if (b.progress !== a.progress) return b.progress - a.progress;
+      return (
+        (a.daysRemaining ?? Number.POSITIVE_INFINITY) -
+        (b.daysRemaining ?? Number.POSITIVE_INFINITY)
+      );
+    }
+
+    if (a.status === 'ok') {
+      const daysDiff =
+        (a.daysRemaining ?? Number.POSITIVE_INFINITY) -
+        (b.daysRemaining ?? Number.POSITIVE_INFINITY);
+      if (daysDiff !== 0) return daysDiff;
+      return (
+        (a.milesRemaining ?? Number.POSITIVE_INFINITY) -
+        (b.milesRemaining ?? Number.POSITIVE_INFINITY)
+      );
+    }
+
+    if (a.monthsInterval !== b.monthsInterval) {
+      return a.monthsInterval - b.monthsInterval;
     }
     return a.mileageInterval - b.mileageInterval;
   });
